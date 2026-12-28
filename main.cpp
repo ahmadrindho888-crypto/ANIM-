@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <math.h>
 
-MYMOD(com.pengguna.gta5anim, GTA5Anim, 0.5, Pengguna)
+MYMOD(com.pengguna.gta5anim, GTA5Anim, 0.7, Pengguna)
 
 #define ANIM_JALAN 0
 #define ANIM_LARI 1
@@ -97,6 +97,97 @@ static void Putar(void* clump, int idTulang, float puntir, float miring, float d
 static const float TEMPO_LARI = 0.82f;     // kecepatan lari (1.0 = asli, makin kecil makin lambat)
 static float lajuHalusLari = 0.0f;
 
+// ---- Inersialisasi (teknik yang dipakai di motion matching) ----
+// Kalau pose tiba-tiba loncat saat ganti animasi, selisihnya disimpan lalu dihilangkan pelan-pelan
+static const float BATAS_LONCAT = 22.0f;   // derajat per frame yang dianggap patah
+static const float WAKTU_LEBUR = 0.11f;    // makin besar makin lembut peleburannya
+
+static const int TULANG[] = { 1, 2, 3, 4, 5, 22, 23, 32, 33, 41, 42, 51, 52 };
+struct Sendi { Quat asli, keluar, selisih; };
+static Sendi sendi[13];
+static bool adaPose = false;
+
+static float Titik(Quat a, Quat b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+
+static void Inersia(void* clump, float dt)
+{
+    const float cosBatas = cosf(BATAS_LONCAT * 0.00872665f);
+    float sisa = exp2f(-dt / WAKTU_LEBUR);
+
+    for (int i = 0; i < 13; i++)
+    {
+        void* data = CariTulang(clump, TULANG[i]);
+        if (!data) continue;
+        uintptr_t frame = *(uintptr_t*)((uintptr_t)data + 0x10);
+        if (!frame) continue;
+        Quat* q = (Quat*)(frame + 8);
+        Quat baru = *q;
+        Sendi& j = sendi[i];
+
+        if (!adaPose) j.selisih = { 0, 0, 0, 1 };
+        else if (fabsf(Titik(baru, j.asli)) < cosBatas)
+            j.selisih = Kali({ -baru.x, -baru.y, -baru.z, baru.w }, j.keluar);
+
+        Quat o = j.selisih;
+        if (o.w < 0) o = { -o.x, -o.y, -o.z, -o.w };
+        o = { o.x * sisa, o.y * sisa, o.z * sisa, 1.0f - (1.0f - o.w) * sisa };
+        float n = sqrtf(Titik(o, o));
+        j.selisih = { o.x / n, o.y / n, o.z / n, o.w / n };
+
+        j.asli = baru;
+        j.keluar = *q = Kali(baru, j.selisih);
+    }
+    adaPose = true;
+}
+
+// ---- Intensitas jalan & lari (1.0 = asli) ----
+static const float LENGAN_JALAN = 1.20f, LENGAN_LARI = 1.45f;
+static const float KAKI_JALAN = 1.03f,  KAKI_LARI = 1.09f;
+static const float BADAN_JALAN = 1.30f, BADAN_LARI = 1.40f;
+
+struct Ayun { int tulang; float jalan, lari; Quat rata; };
+static Ayun ayun[] = {
+    { 32, LENGAN_JALAN, LENGAN_LARI }, { 22, LENGAN_JALAN, LENGAN_LARI },
+    { 33, 1.08f, 1.18f }, { 23, 1.08f, 1.18f },
+    { 41, KAKI_JALAN, KAKI_LARI }, { 51, KAKI_JALAN, KAKI_LARI },
+    { 42, KAKI_JALAN, KAKI_LARI }, { 52, KAKI_JALAN, KAKI_LARI },
+    { 3, BADAN_JALAN, BADAN_LARI },
+};
+static bool adaRata = false;
+
+// perbesar ayunan tiap tulang dari posisi rata-ratanya
+static void Intens(void* clump, float dt, float gerak, float lari)
+{
+    float ikut = 1.0f - exp2f(-dt / 0.45f);
+    for (Ayun& a : ayun)
+    {
+        void* data = CariTulang(clump, a.tulang);
+        if (!data) continue;
+        uintptr_t frame = *(uintptr_t*)((uintptr_t)data + 0x10);
+        if (!frame) continue;
+        Quat* q = (Quat*)(frame + 8);
+        Quat p = *q;
+
+        if (!adaRata) a.rata = p;
+        if (Titik(p, a.rata) < 0) p = { -p.x, -p.y, -p.z, -p.w };
+        Quat r = { a.rata.x + (p.x - a.rata.x) * ikut, a.rata.y + (p.y - a.rata.y) * ikut,
+                   a.rata.z + (p.z - a.rata.z) * ikut, a.rata.w + (p.w - a.rata.w) * ikut };
+        float n = sqrtf(Titik(r, r));
+        a.rata = { r.x / n, r.y / n, r.z / n, r.w / n };
+
+        Quat d = Kali({ -a.rata.x, -a.rata.y, -a.rata.z, a.rata.w }, p);
+        if (d.w < 0) d = { -d.x, -d.y, -d.z, -d.w };
+        float s = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+        if (s < 0.001f) continue;
+
+        float k = 1.0f + (a.jalan + (a.lari - a.jalan) * lari - 1.0f) * gerak;
+        float sudut = atan2f(s, d.w) * k;
+        float f = sinf(sudut) / s;
+        *q = Kali(a.rata, { d.x * f, d.y * f, d.z * f, cosf(sudut) });
+    }
+    adaRata = true;
+}
+
 DECL_HOOKv(UpdateAnim, void* clump, float dt, bool onScreen)
 {
     void* pemain = FindPlayerPed(-1);
@@ -125,9 +216,13 @@ DECL_HOOKv(UpdateAnim, void* clump, float dt, bool onScreen)
     if (lajuMentah > 20.0f || FindPlayerVehicle(-1, false))
     {
         laju = lajuLambat = belok = lajuHalusLari = 0;
+        adaPose = false;
+        adaRata = false;
         condong = miring = lihat = Pegas();
         return;
     }
+
+    Inersia(clump, dt);
 
     // saring dulu biar tidak bergetar
     laju += (lajuMentah - laju) * (1.0f - exp2f(-dt / 0.08f));
@@ -143,6 +238,8 @@ DECL_HOOKv(UpdateAnim, void* clump, float dt, bool onScreen)
     float c = condong.Update(targetCondong, WAKTU_BADAN, dt);
     float r = miring.Update(Batas(belok * MIRING_BELOK, 9.0f) * gerak * ARAH_MIRING, WAKTU_BADAN, dt);
     float l = lihat.Update(Batas(belok * LIHAT_BELOK, 20.0f) * ARAH_LIHAT, WAKTU_KEPALA, dt);
+
+    Intens(clump, dt, gerak, Lembut(2.0f, 4.0f, laju));
 
     Putar(clump, 2, l * 0.10f, r * 0.55f, c * 0.55f);   // Spine
     Putar(clump, 3, l * 0.20f, r * 0.45f, c * 0.45f);   // Spine1
