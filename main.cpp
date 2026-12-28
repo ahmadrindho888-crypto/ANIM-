@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <math.h>
 
-MYMOD(com.pengguna.gta5anim, GTA5Anim, 0.4, Pengguna)
+MYMOD(com.pengguna.gta5anim, GTA5Anim, 0.5, Pengguna)
 
 #define ANIM_JALAN 0
 #define ANIM_LARI 1
@@ -41,7 +41,7 @@ static const float MIRING_BELOK = 3.5f;    // miring saat belok
 static const float LIHAT_BELOK = 7.0f;     // kepala & dada melirik arah belok
 static const float ARAH_MIRING = 1.0f;     // ganti -1.0f kalau miringnya kebalik
 static const float ARAH_LIHAT = 1.0f;      // ganti -1.0f kalau liriknya kebalik
-static const float WAKTU_BADAN = 0.28f;    // makin besar makin halus & berat
+static const float WAKTU_BADAN = 0.35f;    // makin besar makin halus & berat
 static const float WAKTU_KEPALA = 0.16f;   // kepala bergerak lebih dulu
 
 void* (*FindPlayerVehicle)(int, bool);
@@ -94,9 +94,16 @@ static void Putar(void* clump, int idTulang, float puntir, float miring, float d
     *q = Kali(hasil, { 0, 0, sinf(depan * S), cosf(depan * S) });
 }
 
+static const float TEMPO_LARI = 0.82f;     // kecepatan lari (1.0 = asli, makin kecil makin lambat)
+static float lajuHalusLari = 0.0f;
+
 DECL_HOOKv(UpdateAnim, void* clump, float dt, bool onScreen)
 {
-    UpdateAnim(clump, dt, onScreen);
+    void* pemain = FindPlayerPed(-1);
+    float tempo = 1.0f;
+    if (pemain && clump == ClumpDari(pemain) && !FindPlayerVehicle(-1, false))
+        tempo = 1.0f - (1.0f - TEMPO_LARI) * Lembut(2.0f, 4.0f, lajuHalusLari); // jalan tidak ikut melambat
+    UpdateAnim(clump, dt * tempo, onScreen);
 
     void* ped = FindPlayerPed(-1);
     if (!ped || clump != ClumpDari(ped) || dt <= 0.0f) return;
@@ -117,7 +124,7 @@ DECL_HOOKv(UpdateAnim, void* clump, float dt, bool onScreen)
 
     if (lajuMentah > 20.0f || FindPlayerVehicle(-1, false))
     {
-        laju = lajuLambat = belok = 0;
+        laju = lajuLambat = belok = lajuHalusLari = 0;
         condong = miring = lihat = Pegas();
         return;
     }
@@ -127,8 +134,10 @@ DECL_HOOKv(UpdateAnim, void* clump, float dt, bool onScreen)
     lajuLambat += (laju - lajuLambat) * (1.0f - exp2f(-dt / 0.25f));
     belok += (Batas(belokMentah, 6.0f) - belok) * (1.0f - exp2f(-dt / 0.08f));
 
+    lajuHalusLari += (laju - lajuHalusLari) * (1.0f - exp2f(-dt / 0.3f));
+
     float gerak = Lembut(0.5f, 3.0f, laju);
-    float targetCondong = CONDONG_MAKS * Lembut(1.5f, 7.0f, laju)
+    float targetCondong = CONDONG_MAKS * Lembut(1.5f, 6.0f, laju)
                         + Batas((laju - lajuLambat) * CONDONG_GAS * 2.0f, 6.0f);
 
     float c = condong.Update(targetCondong, WAKTU_BADAN, dt);
